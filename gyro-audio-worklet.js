@@ -1,44 +1,123 @@
-/* LIFT/OS real-time gyro sonification. No sample interpolation or audio resynthesis.
-   x1 is delayed direct monitoring. x>1 scans recent sensor data with moving grains.
-   A faster read head necessarily revisits history to maintain continuous output. */
-class LiftGyroStream extends AudioWorkletProcessor {
- constructor(){super();this.cap=4096;this.ts=new Float64Array(this.cap);this.x=new Float32Array(this.cap);this.y=new Float32Array(this.cap);this.z=new Float32Array(this.cap);this.count=0;this.arrival=-1e9;this.last=-Infinity;this.active=true;this.mult=16;this.axis='all';this.scale=10;this.history=1000;this.seam=3;this.head=null;this.tail=null;this.next=0;this.direct=0;this.reportAt=0;this.clipped=0;this.port.onmessage=e=>this.message(e.data);}
- clear(){this.count=0;this.arrival=-1e9;this.last=-Infinity;this.head=null;this.tail=null;this.next=0;this.direct=0;}
- message(m){if(!m)return;
-  if(m.type==='stop'){this.active=false;return;}
-  if(m.type==='clear'){this.clear();return;}
-  if(m.type==='config'){const mult=Math.min(128,Math.max(1,+m.mult||1)),history=Math.min(4000,Math.max(250,+m.history||1000)),seam=m.seam===0?0:3;
-   if(mult!==this.mult||history!==this.history||seam!==this.seam){this.head=null;this.tail=null;this.next=0;this.direct=0;}
-   this.mult=mult;this.history=history;this.seam=seam;this.axis=['all','0','1','2'].includes(m.axis)?m.axis:'all';this.scale=Math.max(1,Math.min(250,+m.scale||10));return;}
-  if(m.type==='samples'){for(const r of m.rows||[]){if(!r||r.length!==4||!r.every(Number.isFinite)||r[0]<=this.last)continue;if(this.count&&r[0]-this.last>350)this.clear();const i=this.count%this.cap;this.ts[i]=r[0];this.x[i]=r[1];this.y[i]=r[2];this.z[i]=r[3];this.count++;this.last=r[0];this.arrival=currentFrame;}}
+/* LIFT/OS 4.4: causal, phase-tracked spectral pitch multiplication.
+ * The analysis follows recent RAW gyroscope measurements at their timestamps.
+ * The synthesis runs continuously at the audio sample rate with independent
+ * oscillator phases. No grain replay, buffer looping, or time compression.
+ * x1 bypass is delayed nearest-neighbor monitoring; x>1 is a sinusoidal model.
+ */
+const TAU=2*Math.PI, GRID=.5, MAXBIN=100, TABLE=4096;
+const cosine=new Float32Array(TABLE+1);
+for(let i=0;i<=TABLE;i++)cosine[i]=Math.cos(TAU*i/TABLE);
+function wrap(a){return a-TAU*Math.round(a/TAU);}
+function clamp(x,a,b){return Math.max(a,Math.min(b,x));}
+function oscillator(phase){const z=phase*TABLE,i=Math.floor(z);return cosine[i]+(cosine[i+1]-cosine[i])*(z-i);}
+class LiftGyroPhase extends AudioWorkletProcessor {
+ constructor(){
+  super();this.cap=256;this.rows=new Array(this.cap);this.count=0;this.last=-Infinity;this.arrival=-Infinity;this.active=true;
+  this.mult=16;this.axis='all';this.scale=10;this.window=24;this.period=1000/60;this.hop=0;this.analyzed=-Infinity;this.previous=null;
+  this.tracks=[[],[],[]];this.direct=0;this.reportAt=0;this.clipped=0;this.fs=0;this.span=0;this.lastFreq=[0,0,0];
+  this.port.onmessage=e=>this.message(e.data);
  }
- oldest(){return Math.max(0,this.count-this.cap);}
- stamp(i){return this.ts[i%this.cap];}
- nearest(t,guess){const lo=this.oldest(),hi=this.count-1;if(hi<=lo)return lo;let a=lo,b=hi;
-  if(Number.isFinite(guess)&&guess>=lo&&guess<=hi&&this.stamp(guess)<=t){a=guess;}
-  while(a<b){const mid=Math.floor((a+b)/2);if(this.stamp(mid)<t)a=mid+1;else b=mid;}
-  if(a>lo&&Math.abs(this.stamp(a-1)-t)<=Math.abs(this.stamp(a)-t))a--;return a;
- }
- makeGrain(frame){const available=this.last-this.stamp(this.oldest());if(available<Math.min(180,this.mult*12))return null;
-  const span=Math.min(available,Math.max(this.history,this.mult*24),this.mult*140),length=Math.max(1,Math.floor(span/this.mult*sampleRate/1000)),fade=Math.min(Math.round(sampleRate*this.seam/1000),Math.floor(length/4));
-  const t=this.last-(length-1)*this.mult*1000/sampleRate;
-  return {start:t,frame,length,fade,cursor:this.nearest(t),end:frame+length};
- }
- sampleHead(g,frame){g.cursor=this.nearest(g.start+(frame-g.frame)*this.mult*1000/sampleRate,g.cursor);return g.cursor%this.cap;}
- channel(i,c){if(this.axis==='all')return c===0?this.x[i]*.67+this.y[i]*.33:this.z[i]*.67+this.y[i]*.33;return this.axis==='0'?this.x[i]:this.axis==='1'?this.y[i]:this.z[i];}
- process(inputs,outputs){const out=outputs[0];if(!out||!out.length)return this.active;const n=out[0].length;const gain=.22/this.scale;let mode='WAITING',lastGrain=0;
-  for(let j=0;j<n;j++){const frame=currentFrame+j,age=(frame-this.arrival)*1000/sampleRate;let a=-1,b=-1,mix=1;
-   if(this.active&&this.count>=2&&age<300){
-    if(this.mult===1){const target=this.last+age-75;if(target>=this.stamp(this.oldest())&&target<=this.last+30){this.direct=this.nearest(target,this.direct);a=this.direct%this.cap;mode='DIRECT';}}
-    else {
-     if(!this.head||frame>=this.next){const g=this.makeGrain(frame);if(g){this.tail=this.head&&frame<this.head.end?this.head:null;this.head=g;this.next=frame+Math.max(1,g.length-g.fade);}}
-     if(this.head&&frame<this.head.end){a=this.sampleHead(this.head,frame);mode='LIVE';lastGrain=this.head.length*1000/sampleRate;if(this.tail&&frame<this.tail.end&&this.head.fade>0){b=this.sampleHead(this.tail,frame);mix=Math.min(1,(frame-this.head.frame)/this.head.fade);}else this.tail=null;}
-    }
-   }else {this.head=null;this.tail=null;this.next=0;if(this.count>=2)mode='SIGNAL LOST';}
-   for(let c=0;c<out.length;c++){let val=a<0?0:this.channel(a,c);if(b>=0)val=val*mix+this.channel(b,c)*(1-mix);val*=gain;if(Math.abs(val)>1)this.clipped++;out[c][j]=Math.max(-1,Math.min(1,val));}
+ clear(){this.count=0;this.last=-Infinity;this.arrival=-Infinity;this.period=1000/60;this.hop=0;this.analyzed=-Infinity;this.previous=null;this.tracks=[[],[],[]];this.direct=0;this.fs=0;this.span=0;this.lastFreq=[0,0,0];}
+ message(m){
+  if(!m)return;if(m.type==='stop'){this.active=false;return;}if(m.type==='clear'){this.clear();return;}
+  if(m.type==='config'){
+   const win=[16,24,32,64].includes(+m.window)?+m.window:24, mult=clamp(+m.mult||1,1,128);
+   if(win!==this.window){this.window=win;this.previous=null;this.hop=99;}
+   if(mult!==this.mult&&this.mult===1)this.hop=99;
+   this.mult=mult;this.axis=['all','0','1','2'].includes(m.axis)?m.axis:'all';this.scale=clamp(+m.scale||10,1,250);return;
   }
-  if(currentFrame>=this.reportAt){this.reportAt=currentFrame+sampleRate/4;this.port.postMessage({type:'status',mode,grain:lastGrain,clipped:this.clipped});this.clipped=0;}
+  if(m.type==='samples'){
+   let received=false;for(const r of m.rows||[]){
+    if(!r||r.length!==4||!r.every(Number.isFinite)||r[0]<=this.last)continue;
+    if(this.count&&r[0]-this.last>350)this.clear();
+    if(this.count){const d=r[0]-this.last;if(d>=3&&d<=100)this.period+=.08*(d-this.period);}
+    this.rows[this.count%this.cap]=r.slice();this.count++;this.last=r[0];this.arrival=currentFrame;this.hop++;received=true;
+   }
+   // Analyze after every two fresh sensor readings; seeding history performs only one analysis.
+   if(received&&this.mult>1&&this.hop>=2&&this.count>=Math.min(12,this.window)){this.hop=0;this.analyze();}
+  }
+ }
+ get(i){return this.rows[i%this.cap];}
+ analyze(){
+  const n=Math.min(this.count,this.window),data=Array.from({length:n},(_,i)=>this.get(this.count-n+i));
+  const end=data[n-1][0],span=(end-data[0][0])/1000;if(span<.065)return;
+  const fs=(n-1)/span,bins=Math.min(MAXBIN,Math.floor(fs*.475/GRID));if(bins<3)return;
+  this.fs=fs;this.span=span;
+  const weights=new Float64Array(n),tau=new Float64Array(n),mean=[0,0,0];let total=0;
+  // Causal Hann analysis: no future data, no interpolation of irregular sensor samples.
+  for(let i=0;i<n;i++){const t=(data[i][0]-end)/1000;tau[i]=t;const p=clamp((t+span)/span,0,1);const w=.5-.5*Math.cos(TAU*p);weights[i]=w;total+=w;for(let k=0;k<3;k++)mean[k]+=w*data[i][k+1];}
+  if(total<1)return;for(let k=0;k<3;k++)mean[k]/=total;
+  const rr=[new Float64Array(bins+1),new Float64Array(bins+1),new Float64Array(bins+1)],ii=rr.map(()=>new Float64Array(bins+1));
+  for(let b=1;b<=bins;b++){const omega=TAU*b*GRID;for(let i=0;i<n;i++){
+    const co=Math.cos(omega*tau[i])*weights[i],si=-Math.sin(omega*tau[i])*weights[i];
+    for(let k=0;k<3;k++){const x=data[i][k+1]-mean[k];rr[k][b]+=x*co;ii[k][b]+=x*si;}
+  }}
+  const mag=rr.map((r,k)=>r.map((v,b)=>2*Math.hypot(v,ii[k][b])/total)),ph=rr.map((r,k)=>r.map((v,b)=>Math.atan2(ii[k][b],v)));
+  const prev=this.previous,hop=prev?(end-prev.t)/1000:0,df=1/span;
+  for(let k=0;k<3;k++){
+   const a=mag[k],p=ph[k],peak=Math.max(...a),threshold=Math.max(1e-5,peak*.035),peaks=[];
+   // Track genuine local maxima instead of emitting every leakage bin as a separate tone.
+   for(let b=1;b<=bins;b++){
+    if(a[b]<threshold||a[b]<a[b-1]||(b<bins&&a[b]<=a[b+1]))continue;
+    if(b===1&&a[b]<.00001)continue;
+    let off=0;if(b>1&&b<bins){const l=Math.log(Math.max(1e-12,a[b-1])),c=Math.log(Math.max(1e-12,a[b])),r=Math.log(Math.max(1e-12,a[b+1])),den=l-2*c+r;if(Math.abs(den)>1e-9)off=clamp(.5*(l-r)/den,-.5,.5);}
+    const estimate=(b+off)*GRID;let f=estimate;
+    // Phase-vocoder instantaneous frequency at a fixed physical-frequency bin.
+    if(prev&&hop>.008&&hop<.15&&b<prev.mag[k].length&&prev.mag[k][b]>threshold*.7){
+      const phaseF=b*GRID+wrap(p[b]-prev.ph[k][b]-TAU*b*GRID*hop)/(TAU*hop);
+      if(phaseF>0&&phaseF<fs*.49&&Math.abs(phaseF-estimate)<Math.max(.65,df*.35))f=.88*phaseF+.12*estimate;
+    }
+    peaks.push({f:clamp(f,.3,fs*.49),amp:a[b],phase:p[b]/TAU});
+   }
+   peaks.sort((x,y)=>y.amp-x.amp);
+   const selected=[];for(const q of peaks){if(selected.every(x=>Math.abs(x.f-q.f)>Math.max(.55,df*.38)))selected.push(q);if(selected.length>=10)break;}
+   this.lastFreq[k]=selected[0]?.f||0;
+   this.match(k,selected,Math.max(.85,df*.45));
+  }
+  this.previous={t:end,mag,ph};this.analyzed=end;
+ }
+ match(k,peaks,tolerance){
+  const tracks=this.tracks[k],used=new Set();
+  for(const tr of tracks)tr.targetAmp=0;
+  for(const p of peaks){
+   let match=null,d=tolerance;for(const tr of tracks){if(used.has(tr))continue;const diff=Math.abs(tr.targetF-p.f);if(diff<d){d=diff;match=tr;}}
+   if(!match){if(tracks.length>=16)continue;match={f:p.f,targetF:p.f,amp:0,targetAmp:0,phase:((p.phase*this.mult)%1+1)%1};tracks.push(match);}
+   used.add(match);match.targetF=p.f;match.targetAmp=p.amp;
+  }
+ }
+ nearest(t){let a=Math.max(0,this.count-this.cap),b=this.count-1;while(a<b){const m=(a+b)>>1;if(this.get(m)[0]<t)a=m+1;else b=m;}const lo=Math.max(0,this.count-this.cap);if(a>lo&&Math.abs(this.get(a-1)[0]-t)<=Math.abs(this.get(a)[0]-t))a--;return this.get(a);}
+ process(inputs,outputs){
+  const out=outputs[0];if(!out||!out.length)return this.active;const n=out[0].length,gain=.22/this.scale,rate=sampleRate;
+  const age=(currentFrame-this.arrival)*1000/rate,live=this.active&&this.count>=2&&age<250;
+  let mode=live?(this.mult===1?'DIRECT':this.analyzed>-Infinity?'PHASE':'ANALYZING'):(this.count?'SIGNAL LOST':'WAITING');
+  const aa=1-Math.exp(-1/(rate*.012)),ar=1-Math.exp(-1/(rate*.026)),ff=1-Math.exp(-1/(rate*.012));
+  if(live&&this.mult>1&&this.hop>=2&&this.count>=Math.min(12,this.window)){this.hop=0;this.analyze();}
+  for(let j=0;j<n;j++){
+   let x=0,y=0,z=0;
+   if(live&&this.mult===1){
+    // Small timestamp-based jitter buffer; nearest-neighbor only.
+    const target=this.last+age+j*1000/rate-Math.max(35,this.period*2.2);
+    if(target>=this.get(Math.max(0,this.count-this.cap))[0]&&target<=this.last+this.period){const row=this.nearest(target);x=row[1];y=row[2];z=row[3];}
+   }else if(this.mult>1){
+    for(let k=0;k<3;k++){let sum=0;for(const tr of this.tracks[k]){
+      const target=live&&this.analyzed>-Infinity?tr.targetAmp:0;
+      tr.amp+=(target-tr.amp)*(target>tr.amp?aa:ar);tr.f+=(tr.targetF-tr.f)*ff;
+      const hz=tr.f*this.mult;
+      if(tr.amp>1e-8&&hz<rate*.46){sum+=tr.amp*oscillator(tr.phase);tr.phase+=hz/rate;tr.phase-=Math.floor(tr.phase);}
+     }
+     if(k===0)x=sum;else if(k===1)y=sum;else z=sum;
+    }
+   }
+   let L=this.axis==='all'?x*.67+y*.33:this.axis==='0'?x:this.axis==='1'?y:z;
+   let R=this.axis==='all'?z*.67+y*.33:L;
+   if(!this.active||!live&&age>390)L=R=0;
+   L*=gain;R*=gain;if(Math.abs(L)>1||Math.abs(R)>1)this.clipped++;
+   out[0][j]=clamp(L,-1,1);if(out[1])out[1][j]=clamp(R,-1,1);
+  }
+  // Recycle tracks only after their release; never reset phases at analysis boundaries.
+  for(let k=0;k<3;k++)this.tracks[k]=this.tracks[k].filter(t=>t.targetAmp>0||t.amp>1e-6);
+  if(currentFrame>=this.reportAt){this.reportAt=currentFrame+rate/4;this.port.postMessage({type:'status',mode,analysisMs:this.span*1000,fs:this.fs,tracks:this.tracks.reduce((a,b)=>a+b.length,0),peaks:this.lastFreq.slice(),clipped:this.clipped});this.clipped=0;}
   return this.active;
  }
 }
-registerProcessor('lift-gyro-stream-v1',LiftGyroStream);
+registerProcessor('lift-gyro-phase-v2',LiftGyroPhase);
