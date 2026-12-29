@@ -25,6 +25,8 @@ button,#save,select{display:block;border:1px solid #454749;border-radius:7px;fon
 <label for="mode">MICROPHONE • 16-BIT WAV</label>
 <select id="mode"><option value="2">Stereo required</option><option value="1">Allow mono if stereo is unavailable</option></select>
 <section><label><input type="checkbox" id="gps" checked> LOG GPS</label><output id="fix">Local only</output></section>
+<button id="testGps">Check GPS access</button>
+<p id="gpsHelp" role="status" hidden></p>
 <section><small>INPUT</small><output id="inputInfo">Waiting for mic</output></section>
 <section><label for="left">L</label><meter id="left" min="-60" max="0" value="-60"></meter><label for="right">R</label><meter id="right" min="-60" max="0" value="-60"></meter></section>
 <section><small>MOTION</small><output id="motion">Accel + gyro</output></section>
@@ -102,9 +104,62 @@ class PCM extends AudioWorkletProcessor{
 }
 registerProcessor('pcm',PCM)`;
 let run,url;
+const check=el('testGps'),help=el('gpsHelp');
+let checkId=0;
+function gpsError(err){
+ return ['Unavailable','Permission denied','Position unavailable','Timed out'][err.code]||'Unavailable';
+}
+function gpsAdvice(status){
+ help.hidden=false;
+ help.textContent=status==='Permission denied'
+  ? 'In Vanadium, check Settings → Site settings → Location → Ask first. Allow location for '+location.hostname+' and check Android → Apps → Vanadium → Permissions → Location. Then retry.'
+  : 'Check that device location is on. Try again near a window or outdoors while parked.';
+}
+function resetCheck(){
+ checkId++;check.disabled=el('gps').disabled||!el('gps').checked;
+ help.hidden=true;
+}
+el('gps').onchange=()=>{
+ resetCheck();el('fix').textContent=el('gps').checked?'Ready to check':'Off';
+};
+check.onclick=()=>{
+ if(run||!el('gps').checked)return;
+ const id=++checkId;
+ const show=(status,info)=>{
+  if(id!==checkId)return;
+  el('fix').textContent=status;help.hidden=false;help.textContent=info;
+ };
+ const policy=document.permissionsPolicy||document.featurePolicy;
+ if(!isSecureContext||!navigator.geolocation)return show('Unavailable','Open the HTTPS recorder in Vanadium directly.');
+ if(policy?.allowsFeature?.('geolocation')===false)return show('Blocked by page policy','Open the recorder directly in a new tab.');
+ show('Checking…','Allow location if prompted. This test does not save coordinates or use the microphone.');
+ check.disabled=true;
+ // A browser can leave the permission request pending past the fix timeout.
+ const timer=setTimeout(()=>{
+  if(id!==checkId)return;
+  check.disabled=false;
+  show('Still waiting','No reply yet. Check location permissions or retry.');
+ },22000);
+ function done(){
+  clearTimeout(timer);
+  if(id!==checkId)return false;
+  check.disabled=false;return true;
+ }
+ function failed(err){
+  if(!done())return;
+  const status=gpsError(err);
+  el('fix').textContent=status;gpsAdvice(status);
+  if(err.message)help.textContent+=' Browser message: '+err.message;
+ }
+ try{
+  navigator.geolocation.getCurrentPosition(p=>{
+   if(done())show('Fix ±'+Math.round(p.coords.accuracy)+' m','Location works. Start recording when ready.');
+  },failed,{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+ }catch(e){failed({code:e.name==='SecurityError'?1:0,message:e.message})}
+};
 function locate(r){
  if(!r.gps)return;
- const status=t=>{r.status=t;el('fix').textContent=t};
+ const status=t=>{r.status=t;el('fix').textContent=t;help.hidden=true;if(['Permission denied','Position unavailable','Timed out','Unavailable'].includes(t))gpsAdvice(t)};
  if(!navigator.geolocation)return status('Unavailable');
  status('Finding position…');
  try{
@@ -114,7 +169,7 @@ function locate(r){
    r.fixes.push([p.timestamp-performance.timeOrigin,performance.now(),p.timestamp,c.latitude,c.longitude,c.accuracy,c.altitude,c.altitudeAccuracy,c.speed,c.heading]);
    status(r.fixes.length+' fixes • ±'+Math.round(c.accuracy)+' m');
   },err=>{
-   if(run===r&&!r.stopping)status(err.code===1?'Permission denied':'No fix');
+   if(run===r&&!r.stopping)status(gpsError(err));
   },{enableHighAccuracy:true,maximumAge:0,timeout:15000});
  }catch{status('Unavailable')}
 }
@@ -177,7 +232,7 @@ function stop(reason){
 }
 function finish(r,reason){
  if(run!==r)return;
- run=null;el('gps').disabled=false;if(r.watch!=null)navigator.geolocation.clearWatch(r.watch);clearInterval(r.timer);r.stream?.getTracks().forEach(t=>t.stop());r.node?.disconnect();r.ctx?.close().catch(()=>{});r.lock?.release().catch(()=>{});
+ run=null;el('gps').disabled=false;check.disabled=!el('gps').checked;if(r.watch!=null)navigator.geolocation.clearWatch(r.watch);clearInterval(r.timer);r.stream?.getTracks().forEach(t=>t.stop());r.node?.disconnect();r.ctx?.close().catch(()=>{});r.lock?.release().catch(()=>{});
  el('state').className='';el('state').textContent='STOPPED';el('go').hidden=false;el('stop').hidden=true;el('mode').disabled=false;
  note(reason);
  if(!r.frames)return;
@@ -206,7 +261,7 @@ async function start(){
   if(!confirm('Starting a new run removes the previous download link. Already saved it?'))return;
   URL.revokeObjectURL(url);url=null;el('save').hidden=true;
  }
- el('gps').disabled=true;el('fix').textContent=el('gps').checked?'Waiting':'Off';
+ el('gps').disabled=true;resetCheck();el('fix').textContent=el('gps').checked?'Waiting':'Off';
  const r=run={gps:el('gps').checked,status:'Off',fixes:[],strict:el('mode').value==='2',frames:0,n:0,rows:[],chunks:[],gaps:[],diff:0};
  el('go').hidden=true;el('stop').hidden=false;el('stop').disabled=false;el('mode').disabled=true;
  el('state').textContent='STARTING';el('state').className='live';note('Allow microphone and motion access.');
