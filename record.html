@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090a0b">
+<title>LIFT/OS • Run recorder</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:20px 16px;max-width:620px;background:#090a0b;color:#f5f5ef;font:15px/1.4 system-ui}
+header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{letter-spacing:1px;font-weight:900}a,b{color:#ffdf00}a{font-size:14px}
+article{background:#141618;border:1px solid #323538;border-radius:12px;padding:16px;margin:16px 0}
+small,label,output{font: bold 12px monospace;color:#bfc4c8;letter-spacing:1px}
+#clock{font:bold clamp(44px,12vw,70px) monospace;letter-spacing:-3px}
+#state{color:#ffdf00}#state.live{color:#ff826d}
+h1{font-size:20px;margin:0 0 12px}section{margin:12px 0}
+meter{width:100%;height:21px;flex:1}output{letter-spacing:0;color:white;text-align:right}
+button,#save,select{display:block;border:1px solid #454749;border-radius:7px;font:bold 16px system-ui;padding:14px;width:100%;background:#1e2023;color:white;text-align:center;text-decoration:none}
+#go,#save{background:#ffdf00;color:black}button:disabled{opacity:.55}#stop{background:#fa745f;color:#100a09}
+[hidden]{display:none!important}p{color:#bdc2c6;margin:10px 0}select{font-size:14px;padding:10px;margin:6px 0 14px}
+#note{color:white;min-height:42px}footer{margin-top:14px;font-size:13px;color:#bbb}#save{margin-top:12px}
+</style>
+<header><span>LIFT<b>/</b>OS &nbsp; <small>RECORDER</small></span><a href="./">Dashboard</a></header>
+<article>
+<section><span id="clock">00:00.0</span><small id="state">READY</small></section>
+<label for="mode">MICROPHONE • 16-BIT WAV</label>
+<select id="mode"><option value="2">Stereo required</option><option value="1">Allow mono if stereo is unavailable</option></select>
+<section><label><input type="checkbox" id="gps" checked> LOG GPS</label><output id="fix">Local only</output></section>
+<section><small>INPUT</small><output id="inputInfo">Waiting for mic</output></section>
+<section><label for="left">L</label><meter id="left" min="-60" max="0" value="-60"></meter><label for="right">R</label><meter id="right" min="-60" max="0" value="-60"></meter></section>
+<section><small>MOTION</small><output id="motion">Accel + gyro</output></section>
+<section><small>YAW RATE</small><output id="yaw">— °/s</output></section>
+<section><small>SESSION</small><output id="size">10 min limit</output></section>
+<p id="note" role="status">Mount the phone firmly. Start and stop only while parked.</p>
+<button id="go">Start recording</button><button id="stop" hidden>Stop &amp; prepare ZIP</button>
+<a id="save" hidden>Download ZIP</a>
+</article>
+<h1>One run, one file</h1>
+<p>Keep this tab visible. Hiding it stops the run. Save before closing. No uploads. GPS includes precise location when available.</p>
+<p>Allow the mic and motion sensors. Two matching channels may mean duplicated mono. A stereo USB mic can help.</p>
+<footer>WAV + motion.csv + gps.csv + session.json <span>~12 MB/min</span></footer>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), note=t=>el('note').textContent=t;
+const enc=s=>new TextEncoder().encode(s);
+const table=Uint32Array.from({length:256},(_,n)=>{
+ for(let i=0;i<8;i++) n=n&1?0xedb88320^(n>>>1):n>>>1;
+ return n;
+});
+// Store PCM directly. CRC and headers operate on chunks without flattening the recording.
+function archive(files){
+ const local=[],central=[];
+ let offset=0,bytes=0;
+ for(const [name,chunks] of Object.entries(files)){
+  let crc=-1,size=0;
+  for(const chunk of chunks){
+   size+=chunk.length;
+   for(let i=0;i<chunk.length;i++)crc=table[(crc^chunk[i])&255]^(crc>>>8);
+  }
+  const h=new Uint8Array(30),d=new DataView(h.buffer),n=enc(name);
+  d.setUint32(0,0x04034b50,true);d.setUint16(4,20,true);d.setUint16(12,33,true);
+  d.setUint32(14,~crc,true);d.setUint32(18,size,true);d.setUint32(22,size,true);d.setUint16(26,n.length,true);
+  local.push(h,n,...chunks);
+  const c=new Uint8Array(46),v=new DataView(c.buffer);
+  v.setUint32(0,0x02014b50,true);v.setUint16(4,20,true);c.set(h.subarray(4),6);v.setUint32(42,offset,true);
+  central.push(c,n);offset+=30+n.length+size;bytes+=46+n.length;
+ }
+ const e=new DataView(new ArrayBuffer(22));
+ e.setUint32(0,0x06054b50,true);e.setUint16(8,central.length/2,true);e.setUint16(10,central.length/2,true);
+ e.setUint32(12,bytes,true);e.setUint32(16,offset,true);
+ return new Blob([...local,...central,e.buffer],{type:'application/zip'});
+}
+function wav(n,hz,frames){
+ const h=new Uint8Array(44),d=new DataView(h.buffer),len=frames*n*2;
+ h.set(enc('RIFF'));h.set(enc('WAVEfmt '),8);h.set(enc('data'),36);
+ for(const [i,v] of [[4,36+len],[16,16],[24,hz],[28,hz*n*2],[40,len]])d.setUint32(i,v,true);
+ for(const [i,v] of [[20,1],[22,n],[32,n*2],[34,16]])d.setUint16(i,v,true);
+ return h;
+}
+const processor=`
+class PCM extends AudioWorkletProcessor{
+ constructor(){
+  super();this.i=0;this.port.onmessage=()=>{this.done=true;this.flush();this.port.postMessage({end:true})};
+ }
+ flush(){
+  if(!this.i)return;
+  const data=this.buf.slice(0,this.i);
+  this.port.postMessage({data,n:this.n,frame:this.frame},[data.buffer]);this.i=0;
+ }
+ process(inputs){
+  if(this.done)return false;
+  const a=inputs[0];if(!a.length)return true;
+  const n=Math.min(2,a.length);
+  if(!this.buf){this.n=n;this.buf=new Int16Array(4096*n)}
+  if(n!==this.n){this.flush();this.port.postMessage({change:true});return false}
+  for(let j=0;j<a[0].length;j++){
+   if(!this.i)this.frame=currentFrame+j;
+   for(let c=0;c<n;c++)this.buf[this.i++]=Math.max(-32768,Math.min(32767,Math.round(a[c][j]*32768)));
+   if(this.i===this.buf.length)this.flush();
+  }
+  return true;
+ }
+}
+registerProcessor('pcm',PCM)`;
+let run,url;
+function locate(r){
+ if(!r.gps)return;
+ const status=t=>{r.status=t;el('fix').textContent=t};
+ if(!navigator.geolocation)return status('Unavailable');
+ status('Finding position…');
+ try{
+  r.watch=navigator.geolocation.watchPosition(p=>{
+   if(run!==r||r.stopping)return;
+   const c=p.coords;
+   r.fixes.push([p.timestamp-performance.timeOrigin,performance.now(),p.timestamp,c.latitude,c.longitude,c.accuracy,c.altitude,c.altitudeAccuracy,c.speed,c.heading]);
+   status(r.fixes.length+' fixes • ±'+Math.round(c.accuracy)+' m');
+  },err=>{
+   if(run===r&&!r.stopping)status(err.code===1?'Permission denied':'No fix');
+  },{enableHighAccuracy:true,maximumAge:0,timeout:15000});
+ }catch{status('Unavailable')}
+}
+function measure(e){
+ const r=run;if(!r||r.stopping)return;
+ const a=e.accelerationIncludingGravity,l=e.acceleration,w=e.rotationRate;
+ if(!a||!w||![a.x,a.y,a.z,w.beta,w.gamma,w.alpha].every(Number.isFinite))return;
+ const now=performance.now(),t=Math.abs(e.timeStamp-now)<5000?e.timeStamp:now;
+ const m=Math.hypot(a.x,a.y,a.z);
+ const yaw=m>5&&m<15?-(a.x*w.beta+a.y*w.gamma+a.z*w.alpha)/m:null;
+ r.last=now;r.yaw=yaw;
+ r.rows.push([t,now,a.x,a.y,a.z,l?.x,l?.y,l?.z,w.beta,w.gamma,w.alpha,yaw,screen.orientation?.angle]);
+}
+window.addEventListener('devicemotion',measure);
+function update(r){
+ const sec=r.frames/r.ctx.sampleRate;
+ el('clock').textContent=String(Math.floor(sec/60)).padStart(2,'0')+':'+(Math.floor(sec*10)%600/10).toFixed(1).padStart(4,'0');
+ el('motion').textContent=r.rows.length+' samples'+(r.rows.length>1?' • '+Math.round(1000*(r.rows.length-1)/(r.last-r.rows[0][1]))+' Hz':'');
+ el('size').textContent=(r.frames*r.n*2/1e6).toFixed(1)+' MB PCM';
+ el('yaw').textContent=r.yaw==null?'—':r.yaw.toFixed(1)+' °/s';
+ if(r.n)el('inputInfo').textContent=(r.n===1?'Mono':r.diff?'2 ch • L ≠ R':'2 ch • identical')+' / '+r.ctx.sampleRate+' Hz';
+}
+function receive(r,b){
+ if(run!==r)return;
+ if(b.end||b.change)return finish(r,b.change?'Input channel count changed':r.reason);
+ if(!r.frames){
+  r.n=b.n;r.first=b.frame;
+  r.zero=performance.now()+(b.frame/r.ctx.sampleRate-r.ctx.currentTime)*1000;
+  if(r.strict&&b.n!==2)return finish(r,'Only mono reached the recorder. Try a stereo USB mic or allow mono.');
+ }
+ const missing=b.frame-r.first-r.frames;
+ if(missing<0||missing>r.ctx.sampleRate*2)return finish(r,'Audio clock interrupted');
+ if(missing){
+  r.gaps.push({startFrame:r.frames,silentFrames:missing});
+  r.chunks.push(new Uint8Array(missing*r.n*2));r.frames+=missing;
+ }
+ const d=b.data;
+ let l=0,h=0;
+ for(let i=0;i<d.length;i+=b.n){
+  l=Math.max(l,Math.abs(d[i]));
+  if(b.n===2){h=Math.max(h,Math.abs(d[i+1]));if(d[i]!==d[i+1])r.diff++}
+ }
+ el('left').value=20*Math.log10((l||1)/32768);el('right').value=20*Math.log10((h||1)/32768);
+ r.chunks.push(new Uint8Array(d.buffer));r.frames+=d.length/b.n;
+ if(r.stopping)return;
+ update(r);
+ const sec=r.frames/r.ctx.sampleRate;
+ if(sec>3&&!r.rows.length)return stop('No accelerometer + gyro data. Check site permissions.');
+ if(sec>3&&performance.now()-r.last>2500)return stop('Motion stream interrupted');
+ if(sec>=600||r.frames*r.n*2>=120000000)return stop('Recording limit reached');
+ el('state').textContent=r.rows.length?'● REC':'CHECKING';
+ note(!r.rows.length?'Waiting for motion data…':r.n===2&&!r.diff&&sec>1?'Warning • channels identical so far. Possible dual mono.':'Recording locally. Keep this tab visible.'+(r.lock?'':' Keep screen awake.'));
+}
+function stop(reason){
+ const r=run;if(!r||r.stopping)return;
+ r.stopping=true;r.reason=reason;el('stop').disabled=true;
+ if(!r.node)return finish(r,reason);
+ r.node.port.postMessage('stop');
+ setTimeout(()=>finish(r,reason+' • last buffer may be incomplete'),800);
+}
+function finish(r,reason){
+ if(run!==r)return;
+ run=null;el('gps').disabled=false;if(r.watch!=null)navigator.geolocation.clearWatch(r.watch);clearInterval(r.timer);r.stream?.getTracks().forEach(t=>t.stop());r.node?.disconnect();r.ctx?.close().catch(()=>{});r.lock?.release().catch(()=>{});
+ el('state').className='';el('state').textContent='STOPPED';el('go').hidden=false;el('stop').hidden=true;el('mode').disabled=false;
+ note(reason);
+ if(!r.frames)return;
+ update(r);
+ const hz=r.ctx.sampleRate,end=r.frames*1000/hz;
+ const rows=r.rows.filter(x=>x[0]>=r.zero&&x[0]<r.zero+end);
+ const csv=['audio_ms,arrival_ms,ax_gravity_m_s2,ay_gravity_m_s2,az_gravity_m_s2,ax_linear_m_s2,ay_linear_m_s2,az_linear_m_s2,gx_beta_deg_s,gy_gamma_deg_s,gz_alpha_deg_s,yaw_right_est_deg_s,screen_deg'];
+ for(const [t,now,...rest] of rows)csv.push([(t-r.zero).toFixed(3),(now-r.zero).toFixed(3),...rest].join(','));
+ const fixes=r.fixes.filter(x=>x[0]>=r.zero&&x[0]<r.zero+end);
+ const gps=['audio_ms,arrival_ms,unix_ms,latitude_deg,longitude_deg,accuracy_m,altitude_m,altitude_accuracy_m,speed_m_s,heading_deg'];
+ for(const [t,now,...rest] of fixes)gps.push([(t-r.zero).toFixed(3),(now-r.zero).toFixed(3),...rest].join(','));
+ el('fix').textContent=r.gps?(fixes.length?fixes.length+' saved fixes':r.status==='Permission denied'?r.status:'No fix saved'):'Off';
+ const meta={gpsEnabled:r.gps,gpsStatus:r.status,gpsFixes:fixes.length,startUTC:new Date(performance.timeOrigin+r.zero).toISOString(),reason,channels:r.n,frames:r.frames,sampleRate:hz,motionSamples:rows.length,differentStereoFrames:r.n===2?r.diff:null,settings:r.settings,gaps:r.gaps,
+ timing:'audio_ms estimates time from WAV frame zero using browser motion timestamps and AudioContext time. Arrival uses callback time. Hardware latency and clock drift are uncorrected.',
+ axes:'Device coordinates. Yaw approximates right turn rate from gyro projected on acceleration including gravity. Motion can bias it. Blank means unavailable.'};
+ const blob=archive({'gps.csv':[enc(gps.join('\n')+'\n')],'audio.wav':[wav(r.n,hz,r.frames),...r.chunks],'motion.csv':[enc(csv.join('\n')+'\n')],'session.json':[enc(JSON.stringify(meta,null,2))]});
+ url=URL.createObjectURL(blob);const link=el('save');link.href=url;link.download='LIFT-'+meta.startUTC.replace(/[:.]/g,'-')+'.zip';link.hidden=false;
+ link.textContent='Download ZIP • '+(blob.size/1e6).toFixed(1)+' MB';
+ el('motion').textContent=rows.length+' saved samples';
+ note(reason+' '+(r.gaps.length?'Audio gaps padded: '+r.gaps.length+'. ':'')+(!rows.length?'Audio only. ':r.n===2&&!r.diff?'Channels identical. ':'')+'Save before leaving.');
+ el('go').textContent='New run';
+}
+async function start(){
+ if(run)return;
+ if(url){
+  if(!confirm('Starting a new run removes the previous download link. Already saved it?'))return;
+  URL.revokeObjectURL(url);url=null;el('save').hidden=true;
+ }
+ el('gps').disabled=true;el('fix').textContent=el('gps').checked?'Waiting':'Off';
+ const r=run={gps:el('gps').checked,status:'Off',fixes:[],strict:el('mode').value==='2',frames:0,n:0,rows:[],chunks:[],gaps:[],diff:0};
+ el('go').hidden=true;el('stop').hidden=false;el('stop').disabled=false;el('mode').disabled=true;
+ el('state').textContent='STARTING';el('state').className='live';note('Allow microphone and motion access.');
+ el('inputInfo').textContent='Waiting for mic';el('left').value=el('right').value=-60;
+ try{
+  if(!window.isSecureContext||!navigator.mediaDevices||!window.DeviceMotionEvent)throw Error('Open in an HTTPS browser with motion and mic support.');
+  const ctx=r.ctx=new AudioContext();update(r);
+  const perm=DeviceMotionEvent.requestPermission?.();
+  await ctx.resume();
+  if(perm&&await perm!=='granted')throw Error('Motion permission denied.');
+  if(run!==r)return;
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:r.strict?{exact:2}:{ideal:2},sampleRate:{ideal:48000},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  if(run!==r){stream.getTracks().forEach(t=>t.stop());return}
+  r.stream=stream;
+  const track=stream.getAudioTracks()[0],settings=track.getSettings();
+  r.settings={};for(const k of ['channelCount','sampleRate','echoCancellation','noiseSuppression','autoGainControl'])r.settings[k]=settings[k];
+  if(r.strict&&settings.channelCount===1)throw Error('Mic reports mono. Try a stereo USB mic or allow mono.');
+  const moduleURL=URL.createObjectURL(new Blob([processor],{type:'text/javascript'}));
+  try{await ctx.audioWorklet.addModule(moduleURL)}finally{URL.revokeObjectURL(moduleURL)}
+  if(run!==r)return;
+  r.rows.length=0;
+  const node=r.node=new AudioWorkletNode(ctx,'pcm',{channelCount:settings.channelCount===1?1:2,channelCountMode:settings.channelCount===1?'explicit':'max',channelInterpretation:'discrete',outputChannelCount:[1]});
+  node.port.onmessage=e=>receive(r,e.data);
+  node.onprocessorerror=()=>{if(run===r)stop('Audio processor stopped')};
+  track.onended=track.onmute=()=>{if(run===r)stop('Mic interrupted')};
+  r.source=ctx.createMediaStreamSource(stream);r.source.connect(node);node.connect(ctx.destination);
+  locate(r);
+  r.lastAudio=performance.now();
+  r.timer=setInterval(()=>{
+   if(r.frames!==r.previous){r.lastAudio=performance.now();r.previous=r.frames}
+   if(run===r&&performance.now()-r.lastAudio>3000)stop('Audio stalled');
+  },500);
+  const lock=await navigator.wakeLock?.request('screen').catch(()=>null);
+  if(run===r)r.lock=lock;else lock?.release();
+ }catch(err){if(run===r)finish(r,err.name==='OverconstrainedError'?'Stereo unavailable. Try a stereo USB mic or allow mono.':err.message)}
+}
+el('go').onclick=start;el('stop').onclick=()=>stop('Stopped.');
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop('Tab hidden.')});
+window.addEventListener('beforeunload',e=>{if(run||url){e.preventDefault();e.returnValue=true}});
+</script>
+</html>
