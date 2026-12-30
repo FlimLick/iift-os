@@ -25,6 +25,16 @@ svg{position:fixed;top:50%;left:50%;width:100vw;height:100vh;height:100dvh;trans
 </defs>
 <g id="digits"></g>
 <path id="unit" d="M0 0V-64H14L27-34 40-64H54V0H41V-37L31-14H23L13-37V0ZM66 0V-64H103L113-54V-29L103-19H80V0ZM80-32H99V-51H80Z M125 0V-64H139V-39H158V-64H172V0H158V-25H139V0Z" fill-rule="evenodd"/>
+<g id="meter" font-family="monospace" text-anchor="middle">
+ <g transform="translate(91 145)" stroke="#fff" fill="none">
+  <circle r="58" stroke-width="4"/>
+  <circle r="29" stroke-width="2" stroke-dasharray="4 6"/>
+  <path d="M-68 0H68M0-68V68" stroke-width="2"/>
+  <circle id="pip" visibility="hidden" r="9" fill="#ffbd42" stroke="none"/>
+ </g>
+ <text id="gval" x="91" y="255" font-size="41" font-weight="bold" font-style="italic">— G</text>
+</g>
+<text x="895" y="14" text-anchor="end" font-family="sans-serif" font-size="13" fill="#aaa">© OpenStreetMap contributors · ODbL</text>
 </svg>
 <script>
 'use strict';
@@ -50,10 +60,106 @@ function render(value){
    const mask=masks[str[i]]??64;
    Array.from(cell.children).forEach((p,j)=>p.style.display=mask&(1<<j)?'':'none');
  });
+ id('meter').setAttribute('transform','translate('+(start+width-8)+' 0)');
  id('unit').setAttribute('transform','translate('+(start+width-10)+' 382) skewX(-8) scale(1.08)');
 }
+// GPS position stays local. Fetch a coarse rectangle of OSM roads, including
+// untagged streets so a nearby signed highway cannot win by default.
+let area=null, current=null, nextQuery=0, request=null;
+const rad=Math.PI/180;
+function speedTag(tags,forward){
+ if(Object.keys(tags).some(k=>/^maxspeed.*:(conditional|variable|lanes)(:|$)/.test(k)&&tags[k]!=='no'))return null;
+ const raw=tags[forward?'maxspeed:forward':'maxspeed:backward']??tags.maxspeed;
+ const m=/^(\d+(?:\.\d+)?)\s*(mph|km\/h)?$/i.exec((raw||'').trim());
+ if(!m||+m[1]<=0)return null;
+ return Math.round(+m[1]*(m[2]?.toLowerCase()==='mph'?1:1/1.609344));
+}
+function match(c,ways){
+ if(!(c.accuracy<=22))return null;
+ const sx=111320*Math.cos(c.latitude*rad),sy=111320;
+ const moving=c.speed>=3&&Number.isFinite(c.heading);
+ const candidates=[];
+ for(const w of ways){
+  const g=w.geometry,t=w.tags;
+  if(!g||!t)continue;
+  let best=Infinity,limit=null;
+  for(let i=1;i<g.length;i++){
+   const a=g[i-1],b=g[i];
+   if(!a||!b)continue;
+   const x=(a.lon-c.longitude)*sx,y=(a.lat-c.latitude)*sy;
+   const dx=(b.lon-a.lon)*sx,dy=(b.lat-a.lat)*sy,len=Math.hypot(dx,dy);
+   if(!len)continue;
+   const f=Math.max(0,Math.min(1,-(x*dx+y*dy)/(len*len)));
+   const d=Math.hypot(x+f*dx,y+f*dy);
+   if(d>35)continue;
+   const dot=moving?(dx*Math.sin(c.heading*rad)+dy*Math.cos(c.heading*rad))/len:1;
+   if(Math.abs(dot)<.72 || (moving&&(dot<0?/^(yes|1|true)$/.test(t.oneway):t.oneway==='-1')))continue;
+   const score=d+20*(1-Math.abs(dot));
+   if(score>=best)continue;
+   best=score;
+   limit=speedTag(t,dot>=0);
+   if(!moving&&speedTag(t,false)!==limit)limit=null;
+  }
+  if(Number.isFinite(best))candidates.push({best,limit});
+ }
+ candidates.sort((a,b)=>a.best-b.best);
+ const first=candidates[0];
+ if(!first||first.best>Math.min(23,10+c.accuracy)||candidates.some(v=>v.best-first.best<Math.max(5,c.accuracy*.7)&&v.limit!==first.limit))return null;
+ return first.limit;
+}
+function paint(){
+ let limit=null;
+ if(current&&area&&Date.now()-stamp<=4000&&Date.now()-area.time<900000){
+  const c=current;
+  if(Math.abs(c.latitude-area.lat)<.011&&Math.abs(c.longitude-area.lon)<.016)limit=match(c,area.ways);
+ }
+ const color=limit==null?'#fff':+previous<limit?'#00f5ff':+previous>limit?'#ff3535':'#34ff65';
+ for(const name of ['digits','unit'])id(name).setAttribute('fill',color);
+}
+async function roads(c){
+ const now=Date.now();
+ if(request||now<nextQuery||c.accuracy>50)return;
+ if(area&&now-area.time<600000&&Math.abs(c.latitude-area.lat)<.008&&Math.abs(c.longitude-area.lon)<.012)return;
+ const lat=+c.latitude.toFixed(2),lon=+c.longitude.toFixed(2);
+ const box=[lat-.012,lon-.018,lat+.012,lon+.018].map(v=>v.toFixed(3)).join(',');
+ const q='[out:json][timeout:15];way[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|.*_link)$"]('+box+');out tags geom('+box+');';
+ nextQuery=now+20000;
+ const ctrl=request=new AbortController();
+ const timer=setTimeout(()=>ctrl.abort(),20000);
+ try{
+  const res=await fetch('https://overpass-api.de/api/interpreter?data='+encodeURIComponent(q),{signal:ctrl.signal,credentials:'omit',referrerPolicy:'origin'});
+  if(!res.ok)throw Error(res.status);
+  const data=await res.json();
+  if(data.remark||!Array.isArray(data.elements))throw Error('Incomplete map');
+  area={lat,lon,time:Date.now(),ways:data.elements};
+  paint();
+ }catch{nextQuery=Date.now()+45000}
+ finally{clearTimeout(timer);request=null}
+}
+// In-plane acceleration for a phone lying flat. Exclude gravity and vertical bumps.
+let motionTime=0,gx=0,gy=0,shown=0;
+function motion(e){
+ const a=e.acceleration;
+ if(document.hidden||!a||!Number.isFinite(a.x)||!Number.isFinite(a.y))return;
+ const now=performance.now(),alpha=motionTime?1-Math.exp(-(now-motionTime)/180):1;
+ motionTime=now;
+ gx+=alpha*(a.x-gx);gy+=alpha*(a.y-gy);
+ if(now-shown<80)return;
+ shown=now;
+ id('pip').setAttribute('visibility','visible');
+ const g=Math.hypot(gx,gy)/9.80665;
+ id('gval').textContent=g.toFixed(2)+' G';
+ const angle=(window.innerWidth<window.innerHeight?90:window.screen?.orientation?.angle??90)*rad;
+ const k=Math.min(44/9.80665,48/(Math.hypot(gx,gy)||1));
+ const x=gx*Math.cos(angle)-gy*Math.sin(angle),y=gx*Math.sin(angle)+gy*Math.cos(angle);
+ id('pip').setAttribute('transform','translate('+(-x*k)+' '+(-y*k)+')');
+}
+function listen(){window.addEventListener('devicemotion',motion)}
+if(!window.DeviceMotionEvent?.requestPermission)listen();
+else document.addEventListener('click',()=>DeviceMotionEvent.requestPermission().then(s=>{if(s==='granted')listen()}).catch(()=>{}),{once:true});
+
 let watch=null,stamp=0,lock=null,pending=false,retry=0;
-function reset(){stamp=0;render(null)}
+function reset(){stamp=0;current=null;render(null);paint()}
 function stop(){
  if(watch!==null)navigator.geolocation.clearWatch(watch);
  watch=null;reset();
@@ -64,6 +170,7 @@ function fix(pos){
  if(!Number.isFinite(s)||s<0||s>446||!Number.isFinite(pos.timestamp)||Date.now()-pos.timestamp>4000){reset();return}
  stamp=pos.timestamp;
  render(Math.round(s*3600/1609.344));
+ current=pos.coords;paint();roads(current);
 }
 function locate(){
  if(document.hidden||watch!==null||!navigator.geolocation)return;
@@ -92,6 +199,9 @@ document.addEventListener('visibilitychange',()=>document.hidden?stop():resume()
 window.addEventListener('pagehide',stop);
 window.addEventListener('pageshow',resume);
 setInterval(()=>{
+ if(performance.now()-motionTime>1500){
+  motionTime=0;id('gval').textContent='— G';id('pip').setAttribute('visibility','hidden');
+ }
  if(stamp&&Date.now()-stamp>4000)reset();
  if(Date.now()>=retry)awake();
 },500);
