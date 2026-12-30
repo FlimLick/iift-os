@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>GPS · MPH</title>
+<style>
+html,body{margin:0;background:#000;overflow:hidden;overscroll-behavior:none;touch-action:none;user-select:none;width:100%;height:100%}
+svg{position:fixed;top:50%;left:50%;width:100vw;height:100vh;height:100dvh;transform:translate(-50%,-50%) scaleY(-1);fill:white;pointer-events:none}
+@media(orientation:portrait){svg{width:100vh;width:100dvh;height:100vw;transform:translate(-50%,-50%) rotate(90deg) scaleY(-1)}}
+</style>
+<svg viewBox="0 0 900 400" role="img" aria-label="GPS speed in miles per hour">
+<defs>
+<path id="bar" d="M16 0H166L179 13 153 39H29L3 13Z"/>
+<path id="side" d="M0 17L40 57V149L17 172 0 155Z"/>
+<g id="template">
+<use href="#bar"/>
+<use href="#side" transform="translate(182 0) scale(-1 1)"/>
+<use href="#side" transform="translate(182 352) scale(-1 -1)"/>
+<use href="#bar" transform="translate(0 352) scale(1 -1)"/>
+<use href="#side" transform="translate(0 352) scale(1 -1)"/>
+<use href="#side"/>
+<path d="M21 176L40 157H142L161 176 142 195H40Z"/>
+</g>
+</defs>
+<g id="digits"></g>
+<path id="unit" d="M0 0V-64H14L27-34 40-64H54V0H41V-37L31-14H23L13-37V0ZM66 0V-64H103L113-54V-29L103-19H80V0ZM80-32H99V-51H80Z M125 0V-64H139V-39H158V-64H172V0H158V-25H139V0Z" fill-rule="evenodd"/>
+</svg>
+<script>
+'use strict';
+const id=s=>document.getElementById(s);
+const masks=[63,6,91,79,102,109,125,7,127,111];
+const cells=Array.from({length:3},()=>{
+ const cell=id('template').cloneNode(true);
+ cell.removeAttribute('id');
+ id('digits').append(cell);
+ return cell;
+});
+let previous;
+function render(value){
+ const str=value===null?'--':String(value);
+ if(str===previous)return;
+ previous=str;
+ const scale=[0,1.55,1.37,1][str.length];
+ const width=(str.length*210-28)*scale;
+ const start=(900-width-205)/2+27;
+ cells.forEach((cell,i)=>{
+   cell.style.display=i<str.length?'':'none';
+   cell.setAttribute('transform','translate('+(start+i*210*scale)+' 14) skewX(-8) scale('+scale+' 1.055)');
+   const mask=masks[str[i]]??64;
+   Array.from(cell.children).forEach((p,j)=>p.style.display=mask&(1<<j)?'':'none');
+ });
+ id('unit').setAttribute('transform','translate('+(start+width-10)+' 382) skewX(-8) scale(1.08)');
+}
+let watch=null,stamp=0,lock=null,pending=false,retry=0;
+function reset(){stamp=0;render(null)}
+function stop(){
+ if(watch!==null)navigator.geolocation.clearWatch(watch);
+ watch=null;reset();
+}
+function fix(pos){
+ if(document.hidden||pos.timestamp<stamp)return;
+ const s=pos.coords.speed;
+ if(!Number.isFinite(s)||s<0||s>446||!Number.isFinite(pos.timestamp)||Date.now()-pos.timestamp>4000){reset();return}
+ stamp=pos.timestamp;
+ render(Math.round(s*3600/1609.344));
+}
+function locate(){
+ if(document.hidden||watch!==null||!navigator.geolocation)return;
+ try{
+ watch=navigator.geolocation.watchPosition(fix,err=>{
+  reset();
+  if(err.code===1)stop();
+ },{enableHighAccuracy:true,maximumAge:0,timeout:10000});
+ }catch{reset()}
+}
+async function awake(){
+ if(document.hidden||pending||!navigator.wakeLock||(lock&&!lock.released))return;
+ pending=true;
+ try{
+  lock=await navigator.wakeLock.request('screen');
+  lock.addEventListener('release',()=>{retry=Date.now()+3000},{once:true});
+ }catch{retry=Date.now()+15000}
+ finally{pending=false}
+}
+function resume(){locate();awake()}
+document.addEventListener('click',()=>{
+ try{if(!document.fullscreenElement)document.documentElement.requestFullscreen({navigationUI:'hide'}).catch(()=>{})}catch{}
+ resume();
+});
+document.addEventListener('visibilitychange',()=>document.hidden?stop():resume());
+window.addEventListener('pagehide',stop);
+window.addEventListener('pageshow',resume);
+setInterval(()=>{
+ if(stamp&&Date.now()-stamp>4000)reset();
+ if(Date.now()>=retry)awake();
+},500);
+reset();resume();
+</script>
+</html>
