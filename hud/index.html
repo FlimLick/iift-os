@@ -113,7 +113,9 @@ function paint(){
   const c=current;
   if(Math.abs(c.latitude-area.lat)<.011&&Math.abs(c.longitude-area.lon)<.016)limit=match(c,area.ways);
  }
- const color=limit==null?'#fff':+previous<limit?'#00f5ff':+previous>limit?'#ff3535':'#34ff65';
+ const delta=limit==null?NaN:Number(previous)-limit;
+ const color=!Number.isFinite(delta)||delta < -8?'#fff':
+   delta <= -2?'#00f5ff':delta<=0?'#34ff65':delta<=5?'#ffeb00':'#ff3535';
  for(const name of ['digits','unit'])id(name).setAttribute('fill',color);
 }
 async function roads(c){
